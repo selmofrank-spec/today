@@ -1,0 +1,385 @@
+
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="theme-color" content="#0b0b0b" />
+  <title>Pocket Budget</title>
+  <link rel="manifest" href="./manifest.json" />
+  <link rel="apple-touch-icon" href="./icon-192.png" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>html,body,#root{height:100%}</style>
+</head>
+<body class="bg-zinc-100 dark:bg-zinc-900">
+  <div id="root"></div>
+
+  <!-- React & friends -->
+  <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://unpkg.com/recharts/umd/Recharts.min.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+
+  <!-- App code -->
+  <script type="text/babel">
+    const { useEffect, useMemo, useRef, useState } = React;
+    const { PieChart, Pie, Cell, Tooltip, ResponsiveContainer } = Recharts;
+
+    // ---------- Utilities ----------
+    const AUD = new Intl.NumberFormat("en-AU", { style: "currency", currency: "AUD" });
+    const uid = () => Math.random().toString(36).slice(2, 9);
+    const monthKey = (d) => (d ? d.slice(0, 7) : new Date().toISOString().slice(0, 7)); // YYYY-MM
+    const toISO = (d) => {
+      const dt = new Date(d);
+      const z = new Date(dt.getTime() - dt.getTimezoneOffset() * 60000);
+      return z.toISOString().slice(0, 10);
+    };
+    function startOfMonth(isoYYYYMM) { const [y, m] = isoYYYYMM.split("-").map(Number); return new Date(y, m - 1, 1); }
+    function endOfMonth(isoYYYYMM) { const [y, m] = isoYYYYMM.split("-").map(Number); return new Date(y, m, 0); }
+    function clampDate(d) { const dt = new Date(d); dt.setHours(0,0,0,0); return dt; }
+    function addDays(date, days) { const d = new Date(date); d.setDate(d.getDate() + days); return d; }
+    function weeksInMonth(isoYYYYMM, weekStartsOn = 1) { // 1 = Monday
+      const first = startOfMonth(isoYYYYMM);
+      const last = endOfMonth(isoYYYYMM);
+      const days = [];
+      for (let d = new Date(first); d <= last; d = addDays(d, 1)) days.push(new Date(d));
+      const weeks = []; let week = [];
+      const padStart = (days[0].getDay() - weekStartsOn + 7) % 7;
+      for (let i=0;i<padStart;i++) week.push(null);
+      for (const d of days) { week.push(d); if (week.length===7) { weeks.push(week); week=[]; } }
+      if (week.length) { while (week.length<7) week.push(null); weeks.push(week); }
+      return weeks.map((w) => {
+        const realDays = w.filter(Boolean);
+        const s = realDays[0] || w.find(Boolean) || first;
+        const e = realDays[realDays.length - 1] || w.slice().reverse().find(Boolean) || last;
+        return { start: clampDate(s), end: clampDate(e) };
+      });
+    }
+
+    // ---------- Defaults ----------
+    const DEFAULT_CATEGORIES = [
+      { id: uid(), name: "Rent/Mortgage", budget: 0 },
+      { id: uid(), name: "Utilities (Power/Water/Gas)", budget: 0 },
+      { id: uid(), name: "Internet & Mobile", budget: 0 },
+      { id: uid(), name: "Groceries", budget: 0 },
+      { id: uid(), name: "Transport (Fuel/PT)", budget: 0 },
+      { id: uid(), name: "Insurance (Home/Car/Health)", budget: 0 },
+      { id: uid(), name: "Dining / Coffee", budget: 0 },
+      { id: uid(), name: "Entertainment / Subscriptions", budget: 0 },
+      { id: uid(), name: "Health & Fitness", budget: 0 },
+      { id: uid(), name: "Kids/School", budget: 0 },
+      { id: uid(), name: "Pets", budget: 0 },
+      { id: uid(), name: "Gifts/Events", budget: 0 },
+      { id: uid(), name: "Miscellaneous", budget: 0 },
+    ];
+    const DEMO_TXNS = [
+      { id: uid(), type: "income", amount: 5000, categoryId: "_inc_", date: toISO(new Date()), note: "Salary" },
+      { id: uid(), type: "expense", amount: 180, categoryId: null, date: toISO(new Date()), note: "Fuel" },
+      { id: uid(), type: "expense", amount: 250, categoryId: null, date: toISO(new Date()), note: "Groceries" },
+    ];
+
+    // ---------- Main App ----------
+    function App(){
+      // state
+      const [categories, setCategories] = useState(() => JSON.parse(localStorage.getItem("pb_categories")||"null") || DEFAULT_CATEGORIES);
+      const [txns, setTxns] = useState(() => JSON.parse(localStorage.getItem("pb_txns")||"null") || DEMO_TXNS);
+      const [recurring, setRecurring] = useState(() => JSON.parse(localStorage.getItem("pb_recurring")||"null") || [
+        { id: uid(), name: "Rent/Mortgage", amount: 0, categoryId: null, frequency: "monthly", startDate: toISO(new Date()) },
+        { id: uid(), name: "Mobile & Internet", amount: 0, categoryId: null, frequency: "monthly", startDate: toISO(new Date()) },
+      ]);
+      const [selectedMonth, setSelectedMonth] = useState(() => localStorage.getItem("pb_month") || monthKey());
+      const [periodType, setPeriodType] = useState(() => localStorage.getItem("pb_periodType") || "month"); // 'month' | 'week'
+      const [selectedWeekIndex, setSelectedWeekIndex] = useState(() => Number(localStorage.getItem("pb_weekIndex") || 0));
+      const [tab, setTab] = useState("add"); // add | summary | settings
+      const fileInputRef = useRef(null);
+
+      // persist
+      useEffect(()=>localStorage.setItem("pb_categories", JSON.stringify(categories)),[categories]);
+      useEffect(()=>localStorage.setItem("pb_txns", JSON.stringify(txns)),[txns]);
+      useEffect(()=>localStorage.setItem("pb_recurring", JSON.stringify(recurring)),[recurring]);
+      useEffect(()=>localStorage.setItem("pb_month", selectedMonth),[selectedMonth]);
+      useEffect(()=>localStorage.setItem("pb_periodType", periodType),[periodType]);
+      useEffect(()=>localStorage.setItem("pb_weekIndex", String(selectedWeekIndex)),[selectedWeekIndex]);
+
+      // date ranges
+      const monthWeeks = useMemo(()=>weeksInMonth(selectedMonth), [selectedMonth]);
+      useEffect(()=>{ if(selectedWeekIndex >= monthWeeks.length) setSelectedWeekIndex(0); }, [monthWeeks, selectedWeekIndex]);
+      const periodRange = useMemo(()=>{
+        if (periodType==="week"){ const w = monthWeeks[selectedWeekIndex] || monthWeeks[0]; return { start: w.start, end: w.end }; }
+        return { start: startOfMonth(selectedMonth), end: endOfMonth(selectedMonth) };
+      }, [periodType, selectedMonth, monthWeeks, selectedWeekIndex]);
+
+      // derived
+      const periodTxns = useMemo(()=> txns.filter(t=>{
+        const d = clampDate(t.date);
+        return d >= clampDate(periodRange.start) && d <= clampDate(periodRange.end);
+      }), [txns, periodRange]);
+      const income = useMemo(()=> periodTxns.filter(t=>t.type==='income').reduce((a,b)=>a+Number(b.amount||0),0), [periodTxns]);
+      const expenses = useMemo(()=> periodTxns.filter(t=>t.type==='expense').reduce((a,b)=>a+Number(b.amount||0),0), [periodTxns]);
+      const net = income - expenses;
+      const byCategory = useMemo(()=>{
+        const map = new Map();
+        categories.forEach(c=> map.set(c.id, { ...c, spent: 0 }));
+        periodTxns.filter(t=>t.type==='expense').forEach(t=>{
+          const key = t.categoryId || categories[0]?.id;
+          if(!map.has(key)) map.set(key, { id: key, name: "Uncategorised", budget: 0, spent: 0 });
+          map.get(key).spent += Number(t.amount||0);
+        });
+        return Array.from(map.values());
+      }, [periodTxns, categories]);
+      const pieData = byCategory.filter(c=>c.spent>0).map(c=>({ name: c.name, value: c.spent }));
+      const COLORS = ["#3b82f6","#22c55e","#ef4444","#eab308","#8b5cf6","#06b6d4","#f97316","#14b8a6","#f43f5e","#84cc16"];
+
+      // actions
+      function addCategory(name, budget){ setCategories(p=>[...p, { id: uid(), name: name.trim()||"New Category", budget: Number(budget)||0 }]); }
+      function updateCategory(id, patch){ setCategories(p=>p.map(c=>c.id===id?{...c, ...patch}:c)); }
+      function removeCategory(id){ setCategories(p=>p.filter(c=>c.id!==id)); setTxns(p=>p.map(t=> t.categoryId===id?{...t, categoryId:null}:t)); }
+      function addTxn({type, amount, categoryId, date, note, recurrenceId}){
+        setTxns(p=>[{ id: uid(), type, amount: Number(amount)||0, categoryId: type==='expense'? categoryId : "_inc_", date, note: note?.trim()||"", recurrenceId: recurrenceId || null }, ...p]);
+      }
+      function deleteTxn(id){ setTxns(p=>p.filter(t=>t.id!==id)); }
+      function exportJSON(){
+        const blob = new Blob([JSON.stringify({ categories, txns, recurring }, null, 2)], { type: "application/json" });
+        const url = URL.createObjectURL(blob); const a = document.createElement('a'); a.href = url; a.download = `pocket-budget-${monthKey(toISO(periodRange.start))}.json`; a.click(); URL.revokeObjectURL(url);
+      }
+      function importJSON(file){ if(!file) return; const r = new FileReader(); r.onload=()=>{ try{ const data=JSON.parse(r.result); if(Array.isArray(data.categories)) setCategories(data.categories); if(Array.isArray(data.txns)) setTxns(data.txns); if(Array.isArray(data.recurring)) setRecurring(data.recurring);}catch(e){ alert("Invalid file"); } }; r.readAsText(file); }
+      function resetDemo(){ if(!confirm('Reset to demo data?')) return; localStorage.removeItem('pb_categories'); localStorage.removeItem('pb_txns'); localStorage.removeItem('pb_recurring'); setCategories(DEFAULT_CATEGORIES); setTxns(DEMO_TXNS); setRecurring([]); }
+
+      // recurring
+      function nextDatesWithinRange(rec, start, end) {
+        const out = []; let d = clampDate(rec.startDate);
+        if (d < clampDate(start)) {
+          while (d < clampDate(start)) {
+            if (rec.frequency === 'weekly') d = addDays(d, 7);
+            else if (rec.frequency === 'fortnightly') d = addDays(d, 14);
+            else if (rec.frequency === 'monthly') d = new Date(d.getFullYear(), d.getMonth() + 1, d.getDate());
+            else break;
+          }
+        }
+        while (d <= clampDate(end)) {
+          out.push(toISO(d));
+          if (rec.frequency === 'weekly') d = addDays(d, 7);
+          else if (rec.frequency === 'fortnightly') d = addDays(d, 14);
+          else if (rec.frequency === 'monthly') d = new Date(d.getFullYear(), d.getMonth() + 1, d.getDate());
+          else break;
+        }
+        return out;
+      }
+      function applyRecurringToPeriod(){
+        const start = periodRange.start; const end = periodRange.end; const toAdd = [];
+        recurring.forEach(rec => {
+          const cat = rec.categoryId || categories.find(c => c.name.toLowerCase().includes(rec.name.toLowerCase()))?.id || categories[0]?.id;
+          nextDatesWithinRange(rec, start, end).forEach(dateISO => {
+            const exists = txns.some(t => t.recurrenceId === rec.id && t.date === dateISO);
+            if (!exists) toAdd.push({ type: 'expense', amount: rec.amount, categoryId: cat, date: dateISO, note: rec.name, recurrenceId: rec.id });
+          });
+        });
+        if (toAdd.length) { setTxns(p=>[...toAdd.map(x=>({ id: uid(), ...x })), ...p]); alert(`Added ${toAdd.length} recurring item(s) for this period.`);} else { alert('No new recurring items to add for this period.'); }
+      }
+
+      // UI components (inline)
+      const Stat = ({label, value, sub}) => (
+        <div className="flex-1 bg-white/70 dark:bg-zinc-900 rounded-2xl p-4 shadow-sm border border-black/5">
+          <div className="text-xs uppercase tracking-wider text-zinc-500">{label}</div>
+          <div className="text-2xl font-semibold">{value}</div>
+          {sub && <div className="text-xs text-zinc-500 mt-1">{sub}</div>}
+        </div>
+      );
+
+      const TxnForm = () => {
+        const [type, setType] = useState("expense");
+        const [amount, setAmount] = useState("");
+        const [categoryId, setCategoryId] = useState(categories[0]?.id || "");
+        const [date, setDate] = useState(toISO(new Date()));
+        const [note, setNote] = useState("");
+        useEffect(()=>{ if(type==='income') setCategoryId(''); },[type]);
+        return (
+          <div className="mb-3">
+            <div className="flex gap-2 mb-2">
+              <button onClick={()=>setType("expense")} className={`px-3 py-2 rounded-xl text-sm font-medium border ${type==='expense' ? 'bg-zinc-900 text-white dark:bg-white dark:text-zinc-900' : 'bg-white dark:bg-zinc-800'}`}>Expense</button>
+              <button onClick={()=>setType("income")} className={`px-3 py-2 rounded-xl text-sm font-medium border ${type==='income' ? 'bg-zinc-900 text-white dark:bg-white dark:text-zinc-900' : 'bg-white dark:bg-zinc-800'}`}>Income</button>
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <input inputMode="decimal" value={amount} onChange={e=>setAmount(e.target.value)} placeholder="Amount (AUD)" className="px-3 py-2 rounded-xl border bg-white dark:bg-zinc-800" />
+              <input type="date" value={date} onChange={e=>setDate(e.target.value)} className="px-3 py-2 rounded-xl border bg-white dark:bg-zinc-800" />
+              {type==='expense' && (
+                <select value={categoryId} onChange={e=>setCategoryId(e.target.value)} className="col-span-2 px-3 py-2 rounded-xl border bg-white dark:bg-zinc-800">
+                  {categories.map(c=> <option key={c.id} value={c.id}>{c.name}</option>)}
+                </select>
+              )}
+              <input value={note} onChange={e=>setNote(e.target.value)} placeholder="Note (e.g., Groceries)" className="col-span-2 px-3 py-2 rounded-xl border bg-white dark:bg-zinc-800" />
+            </div>
+            <div className="mt-3 flex gap-2">
+              <button onClick={()=>{ if(!amount) return; addTxn({type, amount, categoryId, date, note}); setAmount(''); setNote(''); }} className="px-4 py-2 rounded-xl bg-zinc-900 text-white dark:bg-white dark:text-zinc-900 font-medium">Add {type}</button>
+              <button onClick={()=>{ setAmount(''); setNote(''); }} className="px-4 py-2 rounded-xl border">Clear</button>
+            </div>
+          </div>
+        );
+      };
+
+      const TxnList = () => (
+        <div className="divide-y">
+          {periodTxns.length ? periodTxns.map(t=> (
+            <div key={t.id} className="py-2 flex items-center justify-between">
+              <div>
+                <div className="text-sm font-medium">{t.note || (t.type==='income' ? 'Income' : 'Expense')}</div>
+                <div className="text-xs text-zinc-500">{t.date} · {t.type==='income' ? 'Income' : (categories.find(c=>c.id===t.categoryId)?.name || 'Uncategorised')}</div>
+              </div>
+              <div className={`text-sm tabular-nums ${t.type==='income' ? 'text-emerald-600' : 'text-rose-600'}`}>{t.type==='income' ? '+' : '-'}{AUD.format(Math.abs(t.amount))}</div>
+              <button onClick={()=>deleteTxn(t.id)} className="ml-3 px-3 py-1.5 rounded-lg border text-xs">Delete</button>
+            </div>
+          )) : (<div className="py-6 text-sm text-zinc-500">No transactions for this period.</div>)}
+        </div>
+      );
+
+      const SettingsPanel = () => {
+        // local copies to avoid render loops with main state
+        const [cats, setCats] = useState(categories);
+        const [recs, setRecs] = useState(recurring);
+        useEffect(()=>{ setCats(categories); }, [categories]);
+        useEffect(()=>{ setRecs(recurring); }, [recurring]);
+
+        const [newCat, setNewCat] = useState(""); const [newBud, setNewBud] = useState("");
+        function addCat(){ if(!newCat) return; const nc = { id: uid(), name: newCat.trim(), budget: Number(newBud)||0 }; setCategories(p=>[...p, nc]); setNewCat(''); setNewBud(''); }
+        function updateCat(id, patch){ setCategories(p=>p.map(c=>c.id===id?{...c, ...patch}:c)); }
+        function removeCat(id){ setCategories(p=>p.filter(c=>c.id!==id)); }
+
+        const [name, setName] = useState(""); const [amount, setAmount] = useState(""); const [categoryId, setCategoryId] = useState(categories[0]?.id || ""); const [frequency, setFrequency] = useState("monthly"); const [startDate, setStartDate] = useState(toISO(new Date()));
+        function addRecurring(){ if(!name || !amount) return; setRecurring(p=>[{ id: uid(), name, amount: Number(amount)||0, categoryId, frequency, startDate }, ...p]); setName(''); setAmount(''); }
+
+        return (
+          <div className="space-y-6">
+            <div>
+              <div className="text-sm font-semibold mb-2">Categories & Budgets</div>
+              <div className="grid grid-cols-12 items-center gap-3 mb-2">
+                <input value={newCat} onChange={e=>setNewCat(e.target.value)} placeholder="New category" className="col-span-7 px-3 py-2 rounded-xl border bg-white dark:bg-zinc-800" />
+                <input inputMode="decimal" value={newBud} onChange={e=>setNewBud(e.target.value)} placeholder="Budget / month" className="col-span-3 px-3 py-2 rounded-xl border bg-white dark:bg-zinc-800" />
+                <button onClick={addCat} className="col-span-2 px-3 py-2 rounded-xl border">Add</button>
+              </div>
+              {cats.map(c => (
+                <div key={c.id} className="grid grid-cols-12 items-center gap-3 py-1">
+                  <input value={c.name} onChange={e=>updateCat(c.id, { name: e.target.value })} className="col-span-7 px-3 py-2 rounded-xl border bg-white dark:bg-zinc-800" />
+                  <input inputMode="decimal" value={c.budget} onChange={e=>updateCat(c.id, { budget: Number(e.target.value)||0 })} className="col-span-3 px-3 py-2 rounded-xl border bg-white dark:bg-zinc-800" />
+                  <button onClick={()=>removeCat(c.id)} className="col-span-2 px-3 py-2 rounded-xl border">Delete</button>
+                </div>
+              ))}
+              <div className="mt-3 flex gap-2 flex-wrap">
+                <button onClick={exportJSON} className="px-4 py-2 rounded-xl border">Export JSON</button>
+                <button onClick={()=> fileInputRef.current?.click()} className="px-4 py-2 rounded-xl border">Import JSON</button>
+                <input ref={fileInputRef} type="file" accept="application/json" className="hidden" onChange={e=>importJSON(e.target.files?.[0])} />
+                <button onClick={resetDemo} className="px-4 py-2 rounded-xl border">Reset demo data</button>
+              </div>
+            </div>
+
+            <div>
+              <div className="text-sm font-semibold mb-2">Recurring Bills</div>
+              <div className="flex items-end gap-2 flex-wrap">
+                <input value={name} onChange={e=>setName(e.target.value)} placeholder="Bill name (e.g., Electricity)" className="flex-1 min-w-[160px] px-3 py-2 rounded-xl border bg-white dark:bg-zinc-800" />
+                <input inputMode="decimal" value={amount} onChange={e=>setAmount(e.target.value)} placeholder="Amount" className="w-36 px-3 py-2 rounded-xl border bg-white dark:bg-zinc-800" />
+                <select value={categoryId} onChange={e=>setCategoryId(e.target.value)} className="w-40 px-3 py-2 rounded-xl border bg-white dark:bg-zinc-800">
+                  {categories.map(c=> <option key={c.id} value={c.id}>{c.name}</option>)}
+                </select>
+                <select value={frequency} onChange={e=>setFrequency(e.target.value)} className="w-40 px-3 py-2 rounded-xl border bg-white dark:bg-zinc-800">
+                  <option value="weekly">Weekly</option>
+                  <option value="fortnightly">Fortnightly</option>
+                  <option value="monthly">Monthly</option>
+                </select>
+                <input type="date" value={startDate} onChange={e=>setStartDate(e.target.value)} className="w-40 px-3 py-2 rounded-xl border bg-white dark:bg-zinc-800" />
+                <button onClick={addRecurring} className="px-4 py-2 rounded-xl border">Add</button>
+              </div>
+              <div className="mt-3 divide-y">
+                {recs.length ? recs.map(r => (
+                  <div key={r.id} className="py-2 flex items-center justify-between gap-2">
+                    <div>
+                      <div className="text-sm font-medium">{r.name}</div>
+                      <div className="text-xs text-zinc-500">{AUD.format(r.amount)} · {r.frequency} · starts {r.startDate}</div>
+                    </div>
+                    <div className="text-xs text-zinc-500">{categories.find(c=>c.id===r.categoryId)?.name || 'Uncategorised'}</div>
+                    <button onClick={()=> setRecurring(p=>p.filter(x=>x.id!==r.id))} className="px-3 py-1.5 rounded-lg border text-xs">Delete</button>
+                  </div>
+                )) : (<div className="py-4 text-sm text-zinc-500">No recurring bills yet.</div>)}
+              </div>
+              <div className="mt-3">
+                <button onClick={applyRecurringToPeriod} className="px-4 py-2 rounded-xl border">Apply recurring to current {periodType === 'week' ? 'week' : 'month'}</button>
+              </div>
+            </div>
+          </div>
+        );
+      };
+
+      // Register SW once
+      useEffect(()=>{ if ('serviceWorker' in navigator) { navigator.serviceWorker.register('./service-worker.js'); } }, []);
+
+      // Render
+      return (
+        <div className="min-h-screen bg-gradient-to-b from-zinc-50 to-zinc-100 dark:from-zinc-950 dark:to-zinc-900 text-zinc-900 dark:text-zinc-50 p-4 max-w-3xl mx-auto">
+          <header className="sticky top-0 z-10 backdrop-blur supports-[backdrop-filter]:bg-white/50 dark:supports-[backdrop-filter]:bg-zinc-900/50 rounded-2xl p-3 mb-3 border border-black/5">
+            <div className="flex items-center justify-between gap-3">
+              <div className="text-xl font-bold">Pocket Budget</div>
+              <div className="flex items-center gap-2">
+                <input type="month" value={selectedMonth} onChange={e=>{ setSelectedMonth(e.target.value); setSelectedWeekIndex(0); }} className="px-3 py-2 rounded-xl border bg-white dark:bg-zinc-800" />
+                <select value={periodType} onChange={e=>setPeriodType(e.target.value)} className="px-3 py-2 rounded-xl border bg-white dark:bg-zinc-800">
+                  <option value="month">Monthly</option>
+                  <option value="week">Weekly</option>
+                </select>
+                {periodType==='week' && (
+                  <select value={selectedWeekIndex} onChange={e=>setSelectedWeekIndex(Number(e.target.value))} className="px-3 py-2 rounded-xl border bg-white dark:bg-zinc-800">
+                    {weeksInMonth(selectedMonth).map((w, i)=> (<option key={i} value={i}>Week {i+1}: {toISO(w.start)} → {toISO(w.end)}</option>))}
+                  </select>
+                )}
+              </div>
+            </div>
+          </header>
+
+          <main className="space-y-4">
+            <div className="grid grid-cols-3 gap-3">
+              <Stat label={`Income (${periodType==='week' ? 'week' : selectedMonth})`} value={AUD.format(income)} />
+              <Stat label="Expenses" value={AUD.format(expenses)} />
+              <Stat label="Net" value={AUD.format(net)} sub={net>=0?'You’re under budget':'You’re over budget'} />
+            </div>
+
+            <div className="bg-white/70 dark:bg-zinc-900 rounded-2xl p-4 shadow-sm border border-black/5">
+              <div className="text-sm font-semibold mb-3">Spending by Category</div>
+              <div className="h-56">
+                {pieData.length ? (
+                  <ResponsiveContainer width="100%" height="100%">
+                    <PieChart>
+                      <Pie data={pieData} innerRadius={50} outerRadius={80} paddingAngle={2} dataKey="value" nameKey="name">
+                        {pieData.map((entry, index) => (<Cell key={`cell-${index}`} fill={COLORS[index % COLORS.length]} />))}
+                      </Pie>
+                      <Tooltip formatter={(value) => AUD.format(value)} />
+                    </PieChart>
+                  </ResponsiveContainer>
+                ) : (<div className="text-zinc-500 text-sm">No expenses yet for this period.</div>)}
+              </div>
+            </div>
+
+            <div className="bg-white/70 dark:bg-zinc-900 rounded-2xl p-4 shadow-sm border border-black/5">
+              <div className="text-sm font-semibold mb-2">Add Transaction</div>
+              <TxnForm />
+              <div className="text-sm font-semibold mb-2 mt-4">Transactions</div>
+              <TxnList />
+            </div>
+
+            <div className="bg-white/70 dark:bg-zinc-900 rounded-2xl p-4 shadow-sm border border-black/5">
+              <div className="text-sm font-semibold mb-2">Settings</div>
+              <SettingsPanel />
+            </div>
+
+            <footer className="pt-6 pb-10 text-center text-xs text-zinc-500">
+              <div>Data is stored locally on your device.</div>
+              <div>Tip: Use your browser’s “Add to Home Screen” to install like an app.</div>
+            </footer>
+          </main>
+        </div>
+      );
+    } // end App
+
+    // Mount
+    const root = ReactDOM.createRoot(document.getElementById('root'));
+    root.render(<App />);
+  </script>
+</body>
+</html>
